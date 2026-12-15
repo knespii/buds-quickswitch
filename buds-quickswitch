@@ -1,0 +1,75 @@
+#!/usr/bin/env bash
+# buds-quickswitch – one-key "switch my Galaxy Buds to this computer" for Linux.
+#
+# Connected  → disconnects the earbuds, so your phone can take them.
+# Disconnected → connects them and moves all audio to them.
+#
+# Which earbuds: $BUDS_MAC, else ~/.config/buds-quickswitch/mac, else the first paired
+# Bluetooth device whose name contains "Buds".
+# Needs: bluetoothctl (BlueZ), pactl (PipeWire or PulseAudio), notify-send (optional).
+set -u
+
+CONFIG="${XDG_CONFIG_HOME:-$HOME/.config}/buds-quickswitch/mac"
+
+notify() {
+  notify-send -a "Buds Quick Switch" -i audio-headphones \
+    -h string:x-canonical-private-synchronous:buds-quickswitch "${NAME:-Galaxy Buds}" "$1" 2>/dev/null || true
+  echo "$1"
+}
+
+find_mac() {
+  if [ -n "${BUDS_MAC:-}" ]; then echo "$BUDS_MAC"; return; fi
+  if [ -s "$CONFIG" ]; then head -n1 "$CONFIG" | tr -d '[:space:]'; return; fi
+  bluetoothctl devices Paired 2>/dev/null | awk 'tolower($0) ~ /buds/ { print $2; exit }'
+}
+
+MAC="$(find_mac)"
+if [ -z "$MAC" ]; then
+  notify "No paired Galaxy Buds found. Pair them first, or put their address into $CONFIG."
+  exit 1
+fi
+NAME="$(bluetoothctl info "$MAC" 2>/dev/null | sed -n 's/^\s*Name: //p' | head -n1)"
+SINK_ID="${MAC//:/_}"   # PipeWire/PulseAudio sink name: bluez_output.AA_BB_CC_DD_EE_FF.1
+
+connected() { bluetoothctl info "$MAC" 2>/dev/null | grep -q "Connected: yes"; }
+
+# Bluetooth off → turn it on
+if ! bluetoothctl show 2>/dev/null | grep -q "Powered: yes"; then
+  bluetoothctl power on >/dev/null 2>&1
+  sleep 1
+fi
+
+if connected; then
+  bluetoothctl disconnect "$MAC" >/dev/null 2>&1
+  notify "Disconnected – your phone can take them now."
+  exit 0
+fi
+
+notify "Connecting…"
+for _ in 1 2 3; do
+  timeout 12 bluetoothctl connect "$MAC" >/dev/null 2>&1
+  connected && break
+  sleep 2
+done
+if ! connected; then
+  notify "Could not connect. They are probably in use by your phone – disconnect them there and press the shortcut again."
+  exit 1
+fi
+
+# wait for the audio output to appear and make it the default
+sink=""
+for _ in $(seq 1 20); do
+  sink="$(pactl list short sinks | awk -v id="$SINK_ID" '$2 ~ id { print $2; exit }')"
+  [ -n "$sink" ] && break
+  sleep 0.5
+done
+if [ -z "$sink" ]; then
+  notify "Connected, but no audio output showed up – pick the earbuds in your sound settings."
+  exit 1
+fi
+pactl set-default-sink "$sink"
+# move whatever is already playing
+pactl list short sink-inputs | cut -f1 | while read -r stream; do
+  pactl move-sink-input "$stream" "$sink" 2>/dev/null || true
+done
+notify "Connected – audio is playing through the earbuds."
